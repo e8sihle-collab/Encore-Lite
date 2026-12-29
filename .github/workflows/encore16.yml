@@ -1,0 +1,146 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Phase 0. Build px86-dev/Encore-Lite 0.5.7 without changing any upstream code.
+name: EncoreApps16 baseline
+on:
+  push:
+    branches: ['ci/encore16-baseline']
+    paths: ['.github/workflows/encore16.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: encore16-baseline
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      BASELINE: '299a9d6605dbff9cf04c24a26c7b33092bcaa374'
+      FIRMWARE: https://updates.cdn-apple.com/2025FallFCS/fullrestores/047-95808/6C93B138-CA05-438D-BBFC-7B024409B5E6/iPhone10,3,iPhone10,6_16.7.15_20H380_Restore.ipsw
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+    steps:
+      - name: Check out the unchanged source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: px86-dev/Encore-Lite
+          ref: ${{ env.BASELINE }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+
+      - name: Check Apple toolchain and install dependencies
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$BASELINE"
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          xcrun swiftc --version
+          df -h "$RUNNER_TEMP"
+          python3 -m pip install --only-binary=:all: numpy==2.2.6
+          brew install opus
+          prefix="$(brew --prefix opus)"
+          test -s "$prefix/include/opus/opus.h"
+          lipo "$prefix/lib/libopus.a" -verify_arch arm64
+          echo "ENCORE_OPUS_PREFIX=$prefix" >> "$GITHUB_ENV"
+          cd "$RUNNER_TEMP"
+          curl --fail --show-error --location --retry 3 --proto '=https' \
+            -o ipsw.tar.gz https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_macOS_arm64_extras.tar.gz
+          echo 'c0aaf4364e184c980cfaa31a0048fa5828aca10f0ef7933a900c3b3e05f277e3  ipsw.tar.gz' | shasum -a 256 -c -
+          tar -xzf ipsw.tar.gz ipsw
+          ./ipsw version
+
+      - name: Extract iPhone X iOS 16.7.15 (20H380) cache to temporary storage
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir firmware-cache
+          ./ipsw extract --remote --dyld --dyld-arch arm64 --output "$RUNNER_TEMP/firmware-cache" "$FIRMWARE"
+          df -h .
+
+      - name: Validate the arm64 cache and its numbered parts
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, struct
+          from pathlib import Path
+          folder = Path(os.environ['RUNNER_TEMP']) / 'firmware-cache'
+          matches = list(folder.rglob('dyld_shared_cache_arm64'))
+          if len(matches) != 1:
+              raise SystemExit(f'Expected one main arm64 cache, found {len(matches)}')
+          main = matches[0]
+          parts = [p for p in main.parent.glob(main.name + '.*')
+                   if re.fullmatch(r'\.\d+(?:\..+)?', p.name[len(main.name):])]
+          for path in [main, *parts]:
+              if path.is_symlink() or not path.is_file() or path.stat().st_size < 4096:
+                  raise SystemExit(f'Invalid cache file: {path.name}')
+              with path.open('rb') as f:
+                  header = f.read(512)
+              if header[:16].rstrip(b'\0 ').split() != [b'dyld_v1', b'arm64']:
+                  raise SystemExit(f'Unexpected cache header: {path.name}')
+              if path == main:
+                  count = struct.unpack_from('<I', header, 0x18c)[0]
+                  if not count or count != len(parts):
+                      raise SystemExit(f'Expected {count} subcaches, found {len(parts)}')
+          print(f'Found main arm64 cache and {len(parts)} subcaches')
+          with open(os.environ['GITHUB_ENV'], 'a') as out:
+              print(f'IOS16_CACHE={main}', file=out)
+          PY
+
+      - name: Build the original library and run upstream checks
+        run: |
+          set -euo pipefail
+          git diff --exit-code HEAD --
+          python3 -u scripts/build_lite.py --cache "$IOS16_CACHE"
+
+      - name: Verify device target and record build details
+        run: |
+          set -euo pipefail
+          file=build/mobile/EncoreApps16.dylib
+          test -s "$file"
+          test ! -L "$file"
+          codesign --verify --strict --verbose=2 "$file"
+          test "$(lipo -archs "$file")" = arm64
+          xcrun vtool -show-build "$file" > "$RUNNER_TEMP/target.txt"
+          cat "$RUNNER_TEMP/target.txt"
+          grep -Eq '^[[:space:]]*platform[[:space:]]+IOS[[:space:]]*$' "$RUNNER_TEMP/target.txt"
+          grep -Eq '^[[:space:]]*minos[[:space:]]+16\.0(\.0)?[[:space:]]*$' "$RUNNER_TEMP/target.txt"
+          mkdir verified
+          cp "$file" verified/
+          (
+            echo "px86-dev/Encore-Lite $BASELINE"
+            echo "Workflow $GITHUB_SHA"
+            echo "iPhone X | iOS 16.7.15 (20H380) | ipsw 3.1.764"
+            xcodebuild -version
+            xcrun --sdk macosx --show-sdk-version
+            xcrun swiftc --version
+            python3 --version
+            python3 -c 'import numpy; print("NumPy", numpy.__version__)'
+            brew list --versions opus
+            cat "$RUNNER_TEMP/target.txt"
+            otool -L "$file"
+          ) > verified/BUILD.txt
+          cd verified
+          shasum -a 256 EncoreApps16.dylib > SHA256SUMS
+          shasum -a 256 -c SHA256SUMS
+
+      - name: Upload only the verified library and build records
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: EncoreApps16-299a9d6-${{ github.run_attempt }}
+          path: |
+            verified/EncoreApps16.dylib
+            verified/BUILD.txt
+            verified/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
